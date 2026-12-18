@@ -2,7 +2,7 @@ name: qaren prices
 
 on:
   schedule:
-    - cron: '17 */4 * * *'   # every 4 hours
+    - cron: '17 */6 * * *'   # every 6 hours
   workflow_dispatch:
 
 permissions:
@@ -21,7 +21,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - name: collect
         env:
-          QAREN_QUERIES: '["iphone 13","samsung a15","laptop lenovo","bluetooth headphones","smart watch","electric kettle","air fryer","baby diapers"]'
+          QAREN_QUERIES: '["iphone 13","iphone","samsung a15","laptop lenovo","bluetooth headphones","smart watch","electric kettle","air fryer","baby diapers"]'
         run: node worker/scrape.js
       - name: commit
         run: |
@@ -30,5 +30,3 @@ jobs:
           git add data
           git diff --staged --quiet || git commit -m "prices $(date -u +%Y-%m-%dT%H:%MZ)"
           git push
-      - name: keep history on Pages
-        run: echo "Pages serves /data/latest.json and /data/history/*.json"
