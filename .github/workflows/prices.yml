@@ -1,0 +1,34 @@
+name: qaren prices
+
+on:
+  schedule:
+    - cron: '17 */4 * * *'   # every 4 hours
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm init -y >/dev/null 2>&1 && npm i playwright@1.49.1 --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+      - name: collect
+        env:
+          QAREN_QUERIES: '["iphone 13","samsung a15","laptop lenovo","bluetooth headphones","smart watch","electric kettle","air fryer","baby diapers"]'
+        run: node worker/scrape.js
+      - name: commit
+        run: |
+          git config user.name "qaren-bot"
+          git config user.email "qaren-bot@users.noreply.github.com"
+          git add data
+          git diff --staged --quiet || git commit -m "prices $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push
+      - name: keep history on Pages
+        run: echo "Pages serves /data/latest.json and /data/history/*.json"
