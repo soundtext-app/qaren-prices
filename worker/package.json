@@ -1,0 +1,9 @@
+{
+  "name": "qaren-worker",
+  "private": true,
+  "version": "1.0.0",
+  "description": "daily price collector for the qaren app",
+  "dependencies": {
+    "playwright": "^1.49.1"
+  }
+}
