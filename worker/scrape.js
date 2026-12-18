@@ -1,6 +1,6 @@
 /**
  * qaren price collector — runs on a GitHub Actions runner every few hours.
- * Opens each store's search page in headless Chromium (so Cloudflare passes),
+ * Opens each store's search page in headless Chromium,
  * pulls the same fields the app's in-WebView extractors use, and writes:
  *   data/latest.json   snapshot for the app
  *   data/history/<date>.json   one file per day (price history)
@@ -13,6 +13,7 @@ const QUERIES = JSON.parse(process.env.QAREN_QUERIES || '[]');
 const STORES = {
   jumia:  q => `https://www.jumia.com.eg/catalog/?q=${encodeURIComponent(q)}`,
   noon:   q => `https://www.noon.com/egypt-en/search/?q=${encodeURIComponent(q)}`,
+  raya: q => `https://www.rayashop.com/en/search?q=${encodeURIComponent(q)}`,
   amazon: q => `https://www.amazon.eg/s?k=${encodeURIComponent(q)}&language=en_AE`,
 };
 
@@ -56,25 +57,36 @@ const EXTRACT = {
       var im=c.querySelector('img.s-image');var iu=im?(im.getAttribute('src')||''):'';
       seen[asin]=1;out.push({n:n,p:p,u:'https://www.amazon.eg/dp/'+asin,i:iu,g:''});}
     return JSON.stringify(out);})()`,
+  raya: `(function(){${PRICE_HELPERS}
+    var out=[],cards=document.querySelectorAll('article.ProductCardPlpGrid, .ProductCardPlpGrid');
+    for(var i=0;i<cards.length;i++){
+      var c=cards[i];
+      var a=c.querySelector('a.ProductCardPlpGrid__ImageLink[href], a[href]'); if(!a) continue;
+      var href=a.getAttribute('href')||''; if(href.indexOf('/en/')<0) continue;
+      var nEl=c.querySelector('.ProductCardPlpGrid__Name'); var n=nEl?nEl.textContent.trim():'';
+      var pEl=c.querySelector('.ProductCardPlpGrid__Price .text-primary-500');
+      var p=pEl?priceFromText(pEl.textContent):null;
+      var oEl=c.querySelector('.ProductCardPlpGrid__Price .line-through'); var op=oEl?priceFromText(oEl.textContent):null;
+      var im=c.querySelector('img.ProductCardPlpGrid__Thumb')||c.querySelector('img'); var iu=im?(im.getAttribute('src')||''):'';
+      if(n&&p) out.push({n:n,p:p,op:op,u:href.indexOf('http')===0?href:'https://www.rayashop.com'+href,i:iu,g:''});
+    }
+    return JSON.stringify(out);})()`,
+
 };
 
 async function scrapeStore(browser, store, query) {
   const page = await browser.newPage({
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
     locale: 'en-US',
     viewport: { width: 1366, height: 900 },
   });
-  await page.route('**/*', r => {
-    const t = r.request().resourceType();
-    if (t === 'image' || t === 'media' || t === 'font') return r.abort();
-    return r.continue();
-  });
   try {
-    await page.goto(STORES[store](query), { waitUntil: 'domcontentloaded', timeout: 45000 });
-    const sel = { jumia: 'article.prd', noon: 'a[href*="/p/"]', amazon: 'div[data-component-type="s-search-result"]' }[store];
-    await page.waitForSelector(sel, { timeout: 25000 }).catch(() => {});
+    const response = await page.goto(STORES[store](query), { waitUntil: 'domcontentloaded', timeout: 45000 });
+    if ([403,429].includes(response?.status()) || /just a moment|attention required/i.test(await page.title())) {console.log(store+' access blocked; no further requests this run'); return null;}
+    if (!response || !response.ok()) throw new Error('HTTP '+response?.status());
+    const sel = { raya: '.ProductCardPlpGrid__Name', jumia: 'article.prd', noon: 'a[href*="/p/"]', amazon: 'div[data-component-type="s-search-result"]' }[store];
+    await page.waitForSelector(sel, { timeout: 12000 }).catch(() => {});
     const raw = await page.evaluate(EXTRACT[store]);
-    return JSON.parse(raw).slice(0, 40);
+    return JSON.parse(raw).filter(o=>Number.isFinite(o.p)&&o.p>0&&o.n&&o.u).slice(0,40);
   } catch (e) {
     console.error(store, query, 'FAILED', e.message);
     return [];
@@ -84,15 +96,29 @@ async function scrapeStore(browser, store, query) {
 }
 
 (async () => {
-  const browser = await chromium.launch({ args: ['--disable-blink-features=AutomationControlled'] });
-  const today = new Date().toISOString().slice(0, 10);
+  const browser = await chromium.launch({ channel: 'chromium' });
+  const active = (process.env.QAREN_STORES || Object.keys(STORES).join(',')).split(',').filter(s=>STORES[s]);
+  let prior={}; try { prior=JSON.parse(fs.readFileSync('data/latest.json','utf8')); } catch (e) { if(e.code!=='ENOENT') throw e; }
+  const d=new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Cairo',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+  const today=['year','month','day'].map(k=>d.find(x=>x.type===k).value).join('-');
   const snapshot = { updated: new Date().toISOString(), queries: {}, stores: {} };
 
-  for (const q of QUERIES) {
-    snapshot.queries[q] = {};
-    for (const store of Object.keys(STORES)) {
-      const items = await scrapeStore(browser, store, q);
-      snapshot.queries[q][store] = items;
+  const daily={updated:snapshot.updated,queries:{}};
+  for (const store of active) {
+    let challenged=false;
+    for (const q of QUERIES) {
+      snapshot.queries[q] ||= {};
+      daily.queries[q] ||= {};
+      let items=[];
+      if(!challenged) {
+        const result=await scrapeStore(browser,store,q);
+        if(result===null) challenged=true; else items=result;
+      }
+      const captured=new Date().toISOString();
+      items=items.map(o=>({...o,t:captured}));
+      const previous=prior.queries?.[q]?.[store] || [];
+      snapshot.queries[q][store] = items.length ? items : previous.filter(o=>o.p>0&&o.u).map(o=>({...o,t:o.t||prior.updated,stale:true}));
+      if(items.length) daily.queries[q][store]=items;
       snapshot.stores[store] = snapshot.stores[store] || { ok: 0, failed: 0 };
       if (items.length) snapshot.stores[store].ok++; else snapshot.stores[store].failed++;
       console.log(`${store} "${q}": ${items.length} items`);
@@ -103,6 +129,9 @@ async function scrapeStore(browser, store, query) {
 
   fs.mkdirSync('data/history', { recursive: true });
   fs.writeFileSync('data/latest.json', JSON.stringify(snapshot));
-  fs.writeFileSync(path.join('data/history', today + '.json'), JSON.stringify(snapshot));
+  const hist=path.join('data/history',today+'.json');
+  let history={queries:{}}; if(fs.existsSync(hist)) history=JSON.parse(fs.readFileSync(hist,'utf8'));
+  for(const q of Object.keys(daily.queries)) history.queries[q]={...history.queries[q],...daily.queries[q]};
+  if(Object.values(history.queries).some(x=>Object.keys(x).length)) fs.writeFileSync(hist,JSON.stringify({...history,updated:daily.updated}));
   console.log('written data/latest.json and data/history/' + today + '.json');
 })();
